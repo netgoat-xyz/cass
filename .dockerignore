@@ -1,6 +1,9 @@
 .git
 **/.git
 *.md
-**/*_test.go
+*.exe
+cas-api
 .env
 .env.*
+Dockerfile
+**/*_test.go
