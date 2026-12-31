@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -10,13 +11,34 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+)
+
+const (
+	maxJSONBodyBytes  = 1 << 20
+	maxStateFileBytes = 4 << 20
+	maxNameLength     = 128
+	maxEndpointLength = 2048
+	maxVersionLength  = 64
+	maxAuditEntries   = 5000
+)
+
+var (
+	errBodyTooLarge         = errors.New("request body too large")
+	errUnsupportedMediaType = errors.New("content-type must be application/json")
+	errEmptyBody            = errors.New("request body is required")
+	errInvalidJSON          = errors.New("invalid JSON body")
+	errTrailingJSON         = errors.New("request body must contain one JSON object")
 )
 
 type Cluster struct {
@@ -80,25 +102,92 @@ type Server struct {
 	stateFile      string
 	apiKey         string
 	publicURL      string
+	localBaseURL   string
 	allowedOrigins []string
 }
 
-func NewServer(stateFile, apiKey, publicURL string) *Server {
-	s := &Server{stateFile: stateFile, apiKey: apiKey, publicURL: strings.TrimRight(publicURL, "/")}
-	s.normalize()
-	_ = s.load()
-	return s
+func NewServer(stateFile, apiKey, publicURL string) (*Server, error) {
+	s := &Server{stateFile: stateFile, apiKey: apiKey, publicURL: strings.TrimRight(strings.TrimSpace(publicURL), "/")}
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
-// parseAllowedOrigins reads a comma-separated CORS allowlist.
-func parseAllowedOrigins(raw string) []string {
+// setListenAddress records the address the HTTP server binds to so that join
+// URLs can fall back to a request-independent value when CAS_PUBLIC_URL is
+// unset.
+func (s *Server) setListenAddress(addr string) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || port == "" {
+		return
+	}
+	switch host {
+	case "", "0.0.0.0", "::", "[::]":
+		host = "127.0.0.1"
+	}
+	s.localBaseURL = "http://" + net.JoinHostPort(host, port)
+}
+
+// parseAllowedOrigins reads a comma-separated CORS allowlist. Wildcards are
+// rejected because reflecting arbitrary origins would let any website drive
+// the administrative API from a victim's browser.
+func parseAllowedOrigins(raw string) ([]string, error) {
 	var out []string
+	seen := make(map[string]struct{})
 	for _, part := range strings.Split(raw, ",") {
-		if trimmed := strings.TrimSpace(part); trimmed != "" {
-			out = append(out, trimmed)
+		origin := strings.TrimSpace(part)
+		if origin == "" {
+			continue
+		}
+		if origin == "*" || strings.Contains(origin, "*") {
+			return nil, errors.New("CAS_ALLOWED_ORIGINS must not contain wildcard origins")
+		}
+		if strings.ContainsAny(origin, " \t\r\n") {
+			return nil, errors.New("CAS_ALLOWED_ORIGINS contains an invalid origin")
+		}
+		parsed, err := url.Parse(origin)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" ||
+			parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return nil, fmt.Errorf("CAS_ALLOWED_ORIGINS contains invalid origin %q", origin)
+		}
+		if _, ok := seen[origin]; ok {
+			continue
+		}
+		seen[origin] = struct{}{}
+		out = append(out, origin)
+	}
+	return out, nil
+}
+
+func validateAPIKey(key string) error {
+	if key == "" {
+		return errors.New("CAS_API_KEY is required: refusing to start an unauthenticated control-plane API")
+	}
+	if len(key) < 12 {
+		return errors.New("CAS_API_KEY must be at least 12 characters")
+	}
+	if strings.ContainsAny(key, " \t\r\n") {
+		return errors.New("CAS_API_KEY must not contain whitespace")
+	}
+	weak := strings.ToLower(key)
+	for _, candidate := range []string{"secret", "password", "changeme", "change-me", "admin", "replace-with-a-long-random-key", "your-api-key"} {
+		if weak == candidate || strings.Contains(weak, "change-me") || strings.Contains(weak, "changeme") {
+			return errors.New("CAS_API_KEY is a placeholder or weak value")
 		}
 	}
-	return out
+	first := key[0]
+	allSame := true
+	for i := 1; i < len(key); i++ {
+		if key[i] != first {
+			allSame = false
+			break
+		}
+	}
+	if allSame {
+		return errors.New("CAS_API_KEY is a placeholder or weak value")
+	}
+	return nil
 }
 
 func (s *Server) normalize() {
@@ -138,19 +227,31 @@ func (s *Server) load() error {
 		s.normalize()
 		return nil
 	}
-	data, err := os.ReadFile(s.stateFile)
+	info, err := os.Stat(s.stateFile)
 	if errors.Is(err, os.ErrNotExist) {
 		s.normalize()
-		_ = s.persistLocked()
+		if err := s.persistLocked(); err != nil {
+			return fmt.Errorf("initialize state file: %w", err)
+		}
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("read state file metadata: %w", err)
+	}
+	if info.Size() > maxStateFileBytes {
+		return fmt.Errorf("state file exceeds %d bytes", maxStateFileBytes)
+	}
+	data, err := os.ReadFile(s.stateFile)
+	if err != nil {
+		return fmt.Errorf("read state file: %w", err)
 	}
 	if err := json.Unmarshal(data, &s.state); err != nil {
-		return err
+		return fmt.Errorf("decode state file: %w", err)
 	}
 	s.normalize()
+	if err := os.Chmod(s.stateFile, 0o600); err != nil {
+		return fmt.Errorf("restrict state file permissions: %w", err)
+	}
 	return nil
 }
 
@@ -158,35 +259,95 @@ func (s *Server) persistLocked() error {
 	if s.stateFile == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.stateFile), 0o755); err != nil {
+	dir := filepath.Dir(s.stateFile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(s.state, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.stateFile, data, 0o600)
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".cas-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, s.stateFile); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if dirHandle, err := os.Open(dir); err == nil {
+		_ = dirHandle.Sync()
+		_ = dirHandle.Close()
+	}
+	return nil
+}
+
+func (s *Server) cloneStateLocked() state {
+	cp := s.state
+	cp.Instances = append([]Instance(nil), s.state.Instances...)
+	cp.JoinTokens = append([]JoinToken(nil), s.state.JoinTokens...)
+	cp.Deployments = append([]Deployment(nil), s.state.Deployments...)
+	cp.Audit = append([]AuditEntry(nil), s.state.Audit...)
+	cp.Config = make(map[string]any, len(s.state.Config))
+	for key, value := range s.state.Config {
+		cp.Config[key] = value
+	}
+	return cp
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand unavailable")
+	}
+	return b
 }
 
 func newID(prefix string) string {
-	b := make([]byte, 8)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
-	}
-	return prefix + "-" + hex.EncodeToString(b)
+	return prefix + "-" + hex.EncodeToString(randomBytes(8))
 }
 
 func newSecret(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return hex.EncodeToString([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
-	}
-	return hex.EncodeToString(b)
+	return hex.EncodeToString(randomBytes(n))
 }
 
 func hashSecret(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:])
+}
+
+// secureEqual compares secrets using fixed-size hashes so input lengths do not
+// influence timing or permit trivial prefix matching.
+func secureEqual(left, right string) bool {
+	if left == "" || right == "" {
+		return false
+	}
+	leftHash := sha256.Sum256([]byte(left))
+	rightHash := sha256.Sum256([]byte(right))
+	return subtle.ConstantTimeCompare(leftHash[:], rightHash[:]) == 1
 }
 
 func formatFingerprint(raw []byte) string {
@@ -205,8 +366,13 @@ func tokenHint(token string) string {
 	return token[:10] + "…" + token[len(token)-4:]
 }
 
+func shellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
 func jsonResponse(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
@@ -215,18 +381,118 @@ func errorResponse(w http.ResponseWriter, status int, message string) {
 	jsonResponse(w, status, map[string]string{"error": message})
 }
 
-func decodeJSON(r *http.Request, target any) error {
-	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
+func methodNotAllowed(w http.ResponseWriter, methods ...string) {
+	w.Header().Set("Allow", strings.Join(methods, ", "))
+	errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	if contentType != "application/json" && !strings.HasSuffix(contentType, "+json") {
+		return errUnsupportedMediaType
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
-		return err
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return errBodyTooLarge
+		}
+		if errors.Is(err, io.EOF) {
+			return errEmptyBody
+		}
+		return errInvalidJSON
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return errors.New("request body must contain one JSON object")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return errBodyTooLarge
+		}
+		return errTrailingJSON
 	}
 	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errBodyTooLarge):
+		errorResponse(w, http.StatusRequestEntityTooLarge, err.Error())
+	case errors.Is(err, errUnsupportedMediaType):
+		errorResponse(w, http.StatusUnsupportedMediaType, err.Error())
+	case errors.Is(err, errEmptyBody):
+		errorResponse(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, errTrailingJSON):
+		errorResponse(w, http.StatusBadRequest, err.Error())
+	default:
+		errorResponse(w, http.StatusBadRequest, errInvalidJSON.Error())
+	}
+}
+
+func hasControlChars(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateName(value string) (string, error) {
+	name := strings.TrimSpace(value)
+	if name == "" {
+		return "", errors.New("name is required")
+	}
+	if len(name) > maxNameLength {
+		return "", fmt.Errorf("name must not exceed %d characters", maxNameLength)
+	}
+	if hasControlChars(name) {
+		return "", errors.New("name contains invalid control characters")
+	}
+	return name, nil
+}
+
+func validateEndpoint(value string) (string, error) {
+	endpoint := strings.TrimSpace(value)
+	if endpoint == "" {
+		return "", errors.New("endpoint is required")
+	}
+	if len(endpoint) > maxEndpointLength || hasControlChars(endpoint) {
+		return "", errors.New("endpoint is invalid")
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "mongodb") || parsed.Host == "" || parsed.User != nil {
+		return "", errors.New("endpoint must be a valid http(s) or mongodb URL")
+	}
+	return endpoint, nil
+}
+
+func validateVersion(value string) (string, error) {
+	version := strings.TrimSpace(value)
+	if version == "" {
+		return "", errors.New("version is required")
+	}
+	if len(version) > maxVersionLength || hasControlChars(version) {
+		return "", errors.New("version is invalid")
+	}
+	for _, r := range version {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == '+') {
+			return "", errors.New("version contains unsupported characters")
+		}
+	}
+	return version, nil
+}
+
+func validateInstanceID(value string) (string, error) {
+	id := strings.TrimSpace(value)
+	if id == "" {
+		return "", errors.New("instance_id is required")
+	}
+	if len(id) > 128 || hasControlChars(id) {
+		return "", errors.New("instance_id is invalid")
+	}
+	return id, nil
 }
 
 // authorized fails closed: an unset key locks the admin API rather than
@@ -235,26 +501,24 @@ func (s *Server) authorized(r *http.Request) bool {
 	if s.apiKey == "" {
 		return false
 	}
-	value := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-	return subtle.ConstantTimeCompare([]byte(value), []byte(s.apiKey)) == 1
+	scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || value == "" || strings.ContainsAny(value, " \t\r\n") {
+		return false
+	}
+	return secureEqual(value, s.apiKey)
 }
 
 func (s *Server) joinBaseURL(r *http.Request) string {
 	if s.publicURL != "" {
 		return s.publicURL
 	}
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "https"
-	}
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
-	}
-	if host == "" {
-		return "http://127.0.0.1:8088"
-	}
-	return scheme + "://" + host
+	// The join URL is embedded in a `netgoat-agent join` command together with
+	// the plaintext token, so it must never be derived from a client-supplied
+	// `Host` header: a poisoned header would point an operator's shell at an
+	// attacker. When no public URL is configured we fall back to the server's
+	// own listen address (loopback in the shipped topology), which is stable
+	// and cannot be influenced by the request.
+	return s.fallbackURL()
 }
 
 func (s *Server) clusterPublic(r *http.Request) map[string]string {
@@ -263,6 +527,16 @@ func (s *Server) clusterPublic(r *http.Request) map[string]string {
 		"fingerprint": s.state.Cluster.Fingerprint,
 		"join_url":    s.joinBaseURL(r),
 	}
+}
+
+// fallbackURL returns the server's own advertised base URL when no explicit
+// public URL is configured. It is derived from the listen address, never from a
+// request header.
+func (s *Server) fallbackURL() string {
+	if s.localBaseURL != "" {
+		return s.localBaseURL
+	}
+	return "http://127.0.0.1:8088"
 }
 
 // recoverPanics keeps a single malformed request from taking down the control plane.
@@ -278,14 +552,14 @@ func recoverPanics(next http.Handler) http.Handler {
 	})
 }
 
-// allowedOrigin echoes only origins operators explicitly trust. A wildcard here
-// would let any website drive the admin API from a victim's browser.
+// allowedOrigin returns only origins operators explicitly trust. Wildcards are
+// never honored because they would let any website drive the admin API.
 func (s *Server) allowedOrigin(origin string) string {
-	if origin == "" {
+	if origin == "" || strings.ContainsAny(origin, " \t\r\n") {
 		return ""
 	}
 	for _, candidate := range s.allowedOrigins {
-		if candidate == "*" || strings.EqualFold(candidate, origin) {
+		if candidate != "" && candidate != "*" && candidate == origin {
 			return origin
 		}
 	}
@@ -294,22 +568,31 @@ func (s *Server) allowedOrigin(origin string) string {
 
 func (s *Server) handler() http.Handler {
 	return recoverPanics(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin := s.allowedOrigin(r.Header.Get("Origin")); origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		w.Header().Add("Vary", "Origin")
+
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			allowed := s.allowedOrigin(origin)
+			if allowed == "" {
+				errorResponse(w, http.StatusForbidden, "origin not allowed")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", allowed)
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+
 		if r.URL.Path == "/health" || r.URL.Path == "/" {
 			if r.Method != http.MethodGet {
-				errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
+				methodNotAllowed(w, http.MethodGet)
 				return
 			}
 			jsonResponse(w, http.StatusOK, map[string]any{"status": "ok", "service": "netgoat-cas-api", "version": "1.1.0"})
@@ -317,12 +600,21 @@ func (s *Server) handler() http.Handler {
 		}
 
 		// Public join claim — authenticated by one-time join token, not admin key.
-		if r.URL.Path == "/api/join" && r.Method == http.MethodPost {
+		if r.URL.Path == "/api/join" {
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w, http.MethodPost)
+				return
+			}
 			s.joinClaim(w, r)
 			return
 		}
 
-		if !strings.HasPrefix(r.URL.Path, "/api/") || !s.authorized(r) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			errorResponse(w, http.StatusNotFound, "not found")
+			return
+		}
+		if !s.authorized(r) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="netgoat-cas-api"`)
 			errorResponse(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
@@ -331,10 +623,26 @@ func (s *Server) handler() http.Handler {
 }
 
 func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
-	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/"), "/")
-	parts := strings.Split(path, "/")
+	raw := strings.TrimPrefix(r.URL.Path, "/api/")
+	if raw == "" || strings.Contains(raw, "//") || strings.Contains(raw, "..") {
+		errorResponse(w, http.StatusNotFound, "not found")
+		return
+	}
+	parts := strings.Split(strings.Trim(raw, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		errorResponse(w, http.StatusNotFound, "not found")
+		return
+	}
 	switch parts[0] {
 	case "overview":
+		if len(parts) != 1 {
+			errorResponse(w, http.StatusNotFound, "not found")
+			return
+		}
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, http.MethodGet)
+			return
+		}
 		s.mu.RLock()
 		defer s.mu.RUnlock()
 		pending := 0
@@ -350,8 +658,12 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 			"pending_joins": pending,
 		})
 	case "cluster":
+		if len(parts) != 1 {
+			errorResponse(w, http.StatusNotFound, "not found")
+			return
+		}
 		if r.Method != http.MethodGet {
-			errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
+			methodNotAllowed(w, http.MethodGet)
 			return
 		}
 		s.mu.RLock()
@@ -362,12 +674,24 @@ func (s *Server) routeAPI(w http.ResponseWriter, r *http.Request) {
 	case "instances":
 		s.instances(w, r, parts[1:])
 	case "config":
+		if len(parts) != 1 {
+			errorResponse(w, http.StatusNotFound, "not found")
+			return
+		}
 		s.config(w, r)
 	case "deployments":
+		if len(parts) != 1 {
+			errorResponse(w, http.StatusNotFound, "not found")
+			return
+		}
 		s.deployments(w, r)
 	case "audit":
+		if len(parts) != 1 {
+			errorResponse(w, http.StatusNotFound, "not found")
+			return
+		}
 		if r.Method != http.MethodGet {
-			errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
+			methodNotAllowed(w, http.MethodGet)
 			return
 		}
 		s.mu.RLock()
@@ -417,12 +741,16 @@ func (s *Server) joinTokens(w http.ResponseWriter, r *http.Request, rest []strin
 
 	if len(rest) == 0 && r.Method == http.MethodPost {
 		var input mintJoinInput
-		_ = decodeJSON(r, &input)
-		nameHint := strings.TrimSpace(input.NameHint)
-		if nameHint == "" {
-			nameHint = strings.TrimSpace(input.ExpectedName)
+		if err := decodeJSON(w, r, &input); err != nil {
+			writeDecodeError(w, err)
+			return
 		}
-		if nameHint == "" {
+		rawName := strings.TrimSpace(input.NameHint)
+		if rawName == "" {
+			rawName = strings.TrimSpace(input.ExpectedName)
+		}
+		nameHint, err := validateName(rawName)
+		if err != nil {
 			errorResponse(w, http.StatusBadRequest, "name_hint is required")
 			return
 		}
@@ -447,9 +775,11 @@ func (s *Server) joinTokens(w http.ResponseWriter, r *http.Request, rest []strin
 
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		before := s.cloneStateLocked()
 		s.state.JoinTokens = append(s.state.JoinTokens, token)
 		s.recordLocked("join_token.minted", token.ID)
 		if err := s.persistLocked(); err != nil {
+			s.state = before
 			errorResponse(w, http.StatusInternalServerError, "state persistence failed")
 			return
 		}
@@ -457,10 +787,10 @@ func (s *Server) joinTokens(w http.ResponseWriter, r *http.Request, rest []strin
 		cluster := s.clusterPublic(r)
 		command := fmt.Sprintf(
 			"netgoat-agent join --cas %s --token %s --fingerprint %s --name %s",
-			cluster["join_url"],
-			plain,
-			cluster["fingerprint"],
-			nameHint,
+			shellQuote(cluster["join_url"]),
+			shellQuote(plain),
+			shellQuote(cluster["fingerprint"]),
+			shellQuote(nameHint),
 		)
 		jsonResponse(w, http.StatusCreated, map[string]any{
 			"id":           token.ID,
@@ -483,9 +813,14 @@ func (s *Server) joinTokens(w http.ResponseWriter, r *http.Request, rest []strin
 			if s.state.JoinTokens[i].ID != rest[0] {
 				continue
 			}
+			before := s.cloneStateLocked()
 			s.state.JoinTokens[i].Revoked = true
 			s.recordLocked("join_token.revoked", rest[0])
-			_ = s.persistLocked()
+			if err := s.persistLocked(); err != nil {
+				s.state = before
+				errorResponse(w, http.StatusInternalServerError, "state persistence failed")
+				return
+			}
 			jsonResponse(w, http.StatusOK, map[string]string{"status": "revoked", "id": rest[0]})
 			return
 		}
@@ -493,6 +828,14 @@ func (s *Server) joinTokens(w http.ResponseWriter, r *http.Request, rest []strin
 		return
 	}
 
+	if len(rest) == 0 {
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
+		return
+	}
+	if len(rest) == 1 {
+		methodNotAllowed(w, http.MethodDelete)
+		return
+	}
 	errorResponse(w, http.StatusNotFound, "not found")
 }
 
@@ -512,18 +855,27 @@ func normalizeFP(value string) string {
 
 func (s *Server) joinClaim(w http.ResponseWriter, r *http.Request) {
 	var input joinClaimInput
-	if decodeJSON(r, &input) != nil {
-		errorResponse(w, http.StatusBadRequest, "invalid JSON body")
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	plain := strings.TrimSpace(input.Token)
 	if plain == "" {
 		plain = strings.TrimSpace(input.JoinToken)
 	}
-	name := strings.TrimSpace(input.Name)
-	endpoint := strings.TrimSpace(input.Endpoint)
-	if plain == "" || name == "" || endpoint == "" {
-		errorResponse(w, http.StatusBadRequest, "token, name, and endpoint are required")
+	name, nameErr := validateName(input.Name)
+	endpoint, endpointErr := validateEndpoint(input.Endpoint)
+	if plain == "" || len(plain) > 256 || hasControlChars(plain) {
+		errorResponse(w, http.StatusBadRequest, "token is required")
+		return
+	}
+	if nameErr != nil || endpointErr != nil {
+		errorResponse(w, http.StatusBadRequest, "valid name and endpoint are required")
+		return
+	}
+	nodeFP := strings.TrimSpace(input.NodeFingerprint)
+	if len(nodeFP) > 256 || hasControlChars(nodeFP) {
+		errorResponse(w, http.StatusBadRequest, "node fingerprint is invalid")
 		return
 	}
 
@@ -533,33 +885,36 @@ func (s *Server) joinClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	// Required: when the fingerprint was optional, omitting it downgraded the
 	// join to token-only, so an intercepted token alone could register a node.
-	if providedFP == "" {
+	if strings.TrimSpace(providedFP) == "" {
 		errorResponse(w, http.StatusBadRequest, "cluster fingerprint is required")
+		return
+	}
+	if hasControlChars(providedFP) || len(providedFP) > 256 {
+		errorResponse(w, http.StatusBadRequest, "cluster fingerprint is invalid")
 		return
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if subtle.ConstantTimeCompare([]byte(normalizeFP(providedFP)), []byte(normalizeFP(s.state.Cluster.Fingerprint))) != 1 {
+	if !secureEqual(normalizeFP(providedFP), normalizeFP(s.state.Cluster.Fingerprint)) {
 		errorResponse(w, http.StatusUnauthorized, "cluster fingerprint mismatch")
 		return
 	}
 
 	now := time.Now().UTC()
-	var token *JoinToken
+	candidateHash := hashSecret(plain)
+	matched := -1
 	for i := range s.state.JoinTokens {
-		t := &s.state.JoinTokens[i]
-		if t.TokenHash != hashSecret(plain) {
-			continue
+		if secureEqual(s.state.JoinTokens[i].TokenHash, candidateHash) {
+			matched = i
 		}
-		token = t
-		break
 	}
-	if token == nil {
+	if matched < 0 {
 		errorResponse(w, http.StatusUnauthorized, "invalid join token")
 		return
 	}
+	token := &s.state.JoinTokens[matched]
 	if token.Revoked {
 		errorResponse(w, http.StatusUnauthorized, "join token revoked")
 		return
@@ -582,16 +937,18 @@ func (s *Server) joinClaim(w http.ResponseWriter, r *http.Request) {
 		Status:       "joined",
 		AgentKeyHint: tokenHint(agentKey),
 		AgentKeyHash: hashSecret(agentKey),
-		NodeFP:       strings.TrimSpace(input.NodeFingerprint),
+		NodeFP:       nodeFP,
 		JoinedAt:     &joined,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
+	before := s.cloneStateLocked()
 	token.UsedAt = &joined
 	token.UsedBy = item.ID
 	s.state.Instances = append(s.state.Instances, item)
 	s.recordLocked("instance.joined", item.ID)
 	if err := s.persistLocked(); err != nil {
+		s.state = before
 		errorResponse(w, http.StatusInternalServerError, "state persistence failed")
 		return
 	}
@@ -629,10 +986,49 @@ func (s *Server) instances(w http.ResponseWriter, r *http.Request, rest []string
 		errorResponse(w, http.StatusBadRequest, "use POST /api/join-tokens then POST /api/join to register instances")
 		return
 	}
+	if len(rest) == 0 {
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
+		return
+	}
 	if len(rest) != 1 {
 		errorResponse(w, http.StatusNotFound, "not found")
 		return
 	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodPatch {
+		methodNotAllowed(w, http.MethodGet, http.MethodPatch)
+		return
+	}
+
+	var newName, newEndpoint string
+	if r.Method == http.MethodPatch {
+		var input instanceInput
+		if err := decodeJSON(w, r, &input); err != nil {
+			writeDecodeError(w, err)
+			return
+		}
+		if strings.TrimSpace(input.Name) == "" && strings.TrimSpace(input.Endpoint) == "" {
+			errorResponse(w, http.StatusBadRequest, "at least one of name or endpoint is required")
+			return
+		}
+		if strings.TrimSpace(input.Name) != "" {
+			value, err := validateName(input.Name)
+			if err != nil {
+				errorResponse(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			newName = value
+		}
+		if strings.TrimSpace(input.Endpoint) != "" {
+			value, err := validateEndpoint(input.Endpoint)
+			if err != nil {
+				errorResponse(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			newEndpoint = value
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.state.Instances {
@@ -643,24 +1039,20 @@ func (s *Server) instances(w http.ResponseWriter, r *http.Request, rest []string
 			jsonResponse(w, http.StatusOK, publicInstance(s.state.Instances[i]))
 			return
 		}
-		if r.Method != http.MethodPatch {
-			errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
+		before := s.cloneStateLocked()
+		if newName != "" {
+			s.state.Instances[i].Name = newName
 		}
-		var input instanceInput
-		if decodeJSON(r, &input) != nil {
-			errorResponse(w, http.StatusBadRequest, "invalid JSON body")
-			return
-		}
-		if input.Name != "" {
-			s.state.Instances[i].Name = strings.TrimSpace(input.Name)
-		}
-		if input.Endpoint != "" {
-			s.state.Instances[i].Endpoint = strings.TrimSpace(input.Endpoint)
+		if newEndpoint != "" {
+			s.state.Instances[i].Endpoint = newEndpoint
 		}
 		s.state.Instances[i].UpdatedAt = time.Now().UTC()
 		s.recordLocked("instance.updated", rest[0])
-		_ = s.persistLocked()
+		if err := s.persistLocked(); err != nil {
+			s.state = before
+			errorResponse(w, http.StatusInternalServerError, "state persistence failed")
+			return
+		}
 		jsonResponse(w, http.StatusOK, publicInstance(s.state.Instances[i]))
 		return
 	}
@@ -668,24 +1060,32 @@ func (s *Server) instances(w http.ResponseWriter, r *http.Request, rest []string
 }
 
 func (s *Server) config(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if r.Method != http.MethodGet && r.Method != http.MethodPut {
+		methodNotAllowed(w, http.MethodGet, http.MethodPut)
+		return
+	}
 	if r.Method == http.MethodGet {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
 		jsonResponse(w, http.StatusOK, s.state.Config)
 		return
 	}
-	if r.Method != http.MethodPut {
-		errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	var value map[string]any
-	if decodeJSON(r, &value) != nil {
-		errorResponse(w, http.StatusBadRequest, "invalid JSON object")
+	if err := decodeJSON(w, r, &value); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
+	if value == nil {
+		errorResponse(w, http.StatusBadRequest, "config must be a JSON object")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := s.cloneStateLocked()
 	s.state.Config = value
 	s.recordLocked("config.updated", "config")
 	if err := s.persistLocked(); err != nil {
+		s.state = before
 		errorResponse(w, http.StatusInternalServerError, "state persistence failed")
 		return
 	}
@@ -698,25 +1098,39 @@ type deploymentInput struct {
 }
 
 func (s *Server) deployments(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
+		return
+	}
 	if r.Method == http.MethodGet {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
 		jsonResponse(w, http.StatusOK, s.state.Deployments)
 		return
 	}
-	if r.Method != http.MethodPost {
-		errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	var input deploymentInput
-	if decodeJSON(r, &input) != nil || input.InstanceID == "" || input.Version == "" {
-		errorResponse(w, http.StatusBadRequest, "instance_id and version are required")
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
-	item := Deployment{ID: newID("deploy"), InstanceID: input.InstanceID, Version: input.Version, Status: "queued", CreatedAt: time.Now().UTC()}
+	instanceID, err := validateInstanceID(input.InstanceID)
+	if err != nil {
+		errorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	version, err := validateVersion(input.Version)
+	if err != nil {
+		errorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := s.cloneStateLocked()
+	item := Deployment{ID: newID("deploy"), InstanceID: instanceID, Version: version, Status: "queued", CreatedAt: time.Now().UTC()}
 	s.state.Deployments = append(s.state.Deployments, item)
 	s.recordLocked("deployment.queued", item.ID)
 	if err := s.persistLocked(); err != nil {
+		s.state = before
 		errorResponse(w, http.StatusInternalServerError, "state persistence failed")
 		return
 	}
@@ -725,6 +1139,9 @@ func (s *Server) deployments(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) recordLocked(action, resource string) {
 	s.state.Audit = append(s.state.Audit, AuditEntry{ID: newID("audit"), Action: action, Resource: resource, CreatedAt: time.Now().UTC()})
+	if len(s.state.Audit) > maxAuditEntries {
+		s.state.Audit = append([]AuditEntry(nil), s.state.Audit[len(s.state.Audit)-maxAuditEntries:]...)
+	}
 }
 
 func main() {
@@ -737,12 +1154,20 @@ func main() {
 		stateFile = filepath.Join("data", "cas.json")
 	}
 	apiKey := strings.TrimSpace(os.Getenv("CAS_API_KEY"))
-	if apiKey == "" {
-		log.Fatal("CAS_API_KEY is required: refusing to start an unauthenticated control-plane API")
+	if err := validateAPIKey(apiKey); err != nil {
+		log.Fatal(err)
+	}
+	allowedOrigins, err := parseAllowedOrigins(os.Getenv("CAS_ALLOWED_ORIGINS"))
+	if err != nil {
+		log.Fatal(err)
 	}
 
-	server := NewServer(stateFile, apiKey, os.Getenv("CAS_PUBLIC_URL"))
-	server.allowedOrigins = parseAllowedOrigins(os.Getenv("CAS_ALLOWED_ORIGINS"))
+	server, err := NewServer(stateFile, apiKey, os.Getenv("CAS_PUBLIC_URL"))
+	if err != nil {
+		log.Fatalf("initialize CAS state: %v", err)
+	}
+	server.setListenAddress(addr)
+	server.allowedOrigins = allowedOrigins
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -754,6 +1179,32 @@ func main() {
 		MaxHeaderBytes:    64 << 10,
 	}
 
-	log.Printf("CAS API listening on %s (cluster %s)", addr, server.state.Cluster.ID)
-	log.Fatal(srv.ListenAndServe())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	serveErrors := make(chan error, 1)
+	go func() {
+		log.Printf("CAS API listening on %s (cluster %s)", addr, server.state.Cluster.ID)
+		serveErrors <- srv.ListenAndServe()
+	}()
+
+	exitCode := 0
+	select {
+	case <-ctx.Done():
+		log.Printf("CAS API shutdown signal received")
+	case err := <-serveErrors:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("CAS API server error: %v", err)
+			exitCode = 1
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("CAS API graceful shutdown failed: %v", err)
+		_ = srv.Close()
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
 }
